@@ -1,0 +1,9 @@
+data/*.csv.gz
+data/stats_player_week_*.csv
+data/snap_counts_*.csv
+data/play_by_play_*.csv.gz
+data/injuries_*.csv
+data/ep_weekly_*.csv
+data/db_playerids.csv
+data/games.csv
+data/*.json
