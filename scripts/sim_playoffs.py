@@ -4,6 +4,9 @@
 Bracket (Sleeper default, no reseeding): Week 15: 2v7, 3v6, 4v5; seed 1 byes.
 Week 16: 1 vs winner(4v5), winner(2v7) vs winner(3v6). Week 17: final.
 Pass --bracket winners_bracket.json once Sleeper posts it (after the last Week 14 game) to use the real one.
+Seeding: record, then HEAD-TO-HEAD among teams tied on record, then points for. This is the league's rule,
+not Sleeper's setting (Sleeper breaks ties by points for), so the script warns if Sleeper's bracket differs.
+H2H comes from Sleeper matchups Weeks 1-14 (--matchups-dir with m1.json..m14.json, else fetched live).
 
 Per player per week: score ~ Normal(mean, SD). mean = LSP for that week from --lsp CSV(s)
 (usage_card.py --lsp ... --out lsp.csv); if a week has no LSP for him, the latest LSP week is
@@ -52,9 +55,77 @@ def best_lineup(players, pos, mean):
     return picked + rest[:FLEX]
 
 
-def seeds_from_rosters(R):
-    order = sorted(R, key=lambda r: (-r["wins"], -(r["fpts"] + r["fpts_decimal"] / 100)))
-    return [r["roster_id"] for r in order[:7]]
+def load_h2h(league_id, mdir=None, last_week=14):
+    """Regular-season head-to-head wins: h2h[(a, b)] = times roster a beat roster b (Weeks 1..last_week, finished games).
+    Reads mdir/m{w}.json if given and present, else fetches Sleeper matchups/{w} live."""
+    import urllib.request
+    h2h = {}
+    for w in range(1, last_week + 1):
+        M = None
+        f = os.path.join(mdir, "m%d.json" % w) if mdir else None
+        if f and os.path.exists(f):
+            M = json.load(open(f))
+        else:
+            try:
+                url = "https://api.sleeper.app/v1/league/%s/matchups/%d" % (league_id, w)
+                M = json.load(urllib.request.urlopen(url, timeout=20))
+            except Exception as e:
+                print("H2H: matchups week %d not read (%s)" % (w, e))
+                continue
+        g = {}
+        for e in M or []:
+            if e.get("matchup_id") is not None:
+                g.setdefault(e["matchup_id"], []).append(e)
+        for es in g.values():
+            if len(es) != 2 or not es[0].get("points") and not es[1].get("points"):
+                continue
+            a, b = es
+            if a["points"] == b["points"]:
+                continue
+            win, lose = (a, b) if a["points"] > b["points"] else (b, a)
+            h2h[(win["roster_id"], lose["roster_id"])] = h2h.get((win["roster_id"], lose["roster_id"]), 0) + 1
+    return h2h
+
+
+def _pf(r):
+    s = r.get("settings", r)
+    return s["fpts"] + s.get("fpts_decimal", 0) / 100
+
+
+def _rank_tied(group, h2h):
+    """League rule (Shazan, Dec 13, 2026; overrides Sleeper's points-for setting): a record tie is broken by
+    head-to-head. Two teams: their H2H record. Three or more: combined H2H win% among the tied teams only
+    (ASSUMED until confirmed), re-applied to any subset still tied; if H2H is even, points for."""
+    if len(group) <= 1:
+        return list(group)
+    ids = [r["roster_id"] for r in group]
+    def pct(r):
+        w = sum(h2h.get((r["roster_id"], o), 0) for o in ids if o != r["roster_id"])
+        l = sum(h2h.get((o, r["roster_id"]), 0) for o in ids if o != r["roster_id"])
+        return w / (w + l) if w + l else 0.5
+    tiers = {}
+    for r in group:
+        tiers.setdefault(round(pct(r), 9), []).append(r)
+    out = []
+    for k in sorted(tiers, reverse=True):
+        t = tiers[k]
+        if len(t) == len(group):          # H2H doesn't separate anyone: points for
+            out += sorted(t, key=lambda r: -_pf(r))
+        else:
+            out += _rank_tied(t, h2h)
+    return out
+
+
+def seeds_from_rosters(R, h2h=None, n=7):
+    """Seeding: record (wins), then head-to-head among teams tied on record, then points for."""
+    h2h = h2h or {}
+    by = {}
+    for r in R:
+        by.setdefault(r["settings"]["wins"] if "settings" in r else r["wins"], []).append(r)
+    order = []
+    for wins in sorted(by, reverse=True):
+        order += _rank_tied(by[wins], h2h)
+    return [r["roster_id"] for r in order[:n]]
 
 
 def default_bracket(seeds):
@@ -93,6 +164,8 @@ def main():
     ap.add_argument("--lsp", action="append", default=[], help="CSV from usage_card.py --lsp --out (repeatable)")
     ap.add_argument("--bracket", default=None, help="Sleeper winners_bracket JSON")
     ap.add_argument("--me", type=int, default=12)
+    ap.add_argument("--league", default="1377845963674112000")
+    ap.add_argument("--matchups-dir", default=None, help="dir with Sleeper matchups m1.json..m14.json (else fetched live) for the head-to-head tiebreak")
     ap.add_argument("--sims", type=int, default=10000)
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--swap", action="append", default=[], help='"Out>In" on my roster (In may be a free agent)')
@@ -180,13 +253,22 @@ def main():
         r2 = dict(rosters); r2[a.me] = alt
         scenarios["alternative"] = r2
 
-    seeds = seeds_from_rosters(R)
+    h2h = load_h2h(a.league, a.matchups_dir)
+    seeds = seeds_from_rosters(R, h2h)
+    print("Seeds (record, then head-to-head, then points for): " + ", ".join("%d %s" % (i + 1, teams[s]) for i, s in enumerate(seeds)))
     if a.bracket and os.path.exists(a.bracket):
-        rounds = bracket_from_sleeper(json.load(open(a.bracket)))
+        B = json.load(open(a.bracket))
+        rounds = bracket_from_sleeper(B)
         print("Bracket: Sleeper winners_bracket")
+        # Sleeper seeds by points for; flag it if its bracket disagrees with the league's H2H rule
+        r1 = [x for x in B if x.get("r") == 1]
+        sl_teams = {t for x in r1 for t in (x.get("t1"), x.get("t2")) if t is not None}
+        sl_bye = [t for x in B if x.get("r") == 2 for t in (x.get("t1"), x.get("t2")) if t is not None and t not in sl_teams]
+        if sl_teams | set(sl_bye) != set(seeds) or (sl_bye and sl_bye[0] != seeds[0]):
+            print("WARNING: Sleeper's bracket does not match the head-to-head seeding above (Sleeper uses points for). "
+                  "Tell the commissioner; simming Sleeper's bracket as posted.")
     else:
         rounds = default_bracket(seeds)
-        print("Bracket: default (record, then points for): seeds " + ", ".join("%d %s" % (i + 1, teams[s]) for i, s in enumerate(seeds)))
     alive = set(seeds)
     if a.me not in alive:
         print("NOTE: my roster is not in the top 7 by the current standings; sim still runs for the bracket shown.")
